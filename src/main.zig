@@ -40,81 +40,58 @@ pub fn main() !void {
     const stderr = &stderr_writer.interface;
     defer stderr.flush() catch {};
 
-    try stderr.print("WAM Chapter 2: Unification\n", .{});
-    try stderr.print("==========================\n\n", .{});
-    try stderr.print("Query:   ?- p(Z, h(Z, W), f(W))\n", .{});
-    try stderr.print("Program: p(f(X), h(Y, f(a)), Y)\n\n", .{});
+    try stderr.print("WAM Chapter 3: Flat Resolution\n", .{});
+    try stderr.print("==============================\n\n", .{});
+    try stderr.print("Program:\n", .{});
+    try stderr.print("  q(a, b).\n", .{});
+    try stderr.print("  r(b, c).\n", .{});
+    try stderr.print("  p(X, Y) :- q(X, Z), r(Z, Y).\n\n", .{});
+    try stderr.print("Query: ?- p(a, V).\n\n", .{});
 
     var m = Machine{};
 
-    // === Query instructions: build p(Z, h(Z,W), f(W)) bottom-up ===
-    // put_structure h/2, X3
-    m.execute(.{ .put_structure = .{ .functor = .{ .name = "h", .arity = 2 }, .register = 3 } });
-    // set_variable X2 (Z)
-    m.execute(.{ .set_variable = .{ .register = 2 } });
-    // set_variable X5 (W)
-    m.execute(.{ .set_variable = .{ .register = 5 } });
-    // put_structure f/1, X4
-    m.execute(.{ .put_structure = .{ .functor = .{ .name = "f", .arity = 1 }, .register = 4 } });
-    // set_value X5 (W)
-    m.execute(.{ .set_value = .{ .register = 5 } });
-    // put_structure p/3, X1
-    m.execute(.{ .put_structure = .{ .functor = .{ .name = "p", .arity = 3 }, .register = 1 } });
-    // set_value X2 (Z)
-    m.execute(.{ .set_value = .{ .register = 2 } });
-    // set_value X3 (h(Z,W))
-    m.execute(.{ .set_value = .{ .register = 3 } });
-    // set_value X4 (f(W))
-    m.execute(.{ .set_value = .{ .register = 4 } });
+    // --- q(a, b). ---
+    const q_addr = m.emit(.{ .get_structure = .{ .functor = .{ .name = "a", .arity = 0 }, .register = 1 } });
+    _ = m.emit(.{ .get_structure = .{ .functor = .{ .name = "b", .arity = 0 }, .register = 2 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "q", .arity = 2 }, q_addr);
 
-    // Remember query variable positions
-    const z_addr: Addr = 2; // Z from first set_variable
-    const w_addr: Addr = 3; // W from second set_variable
+    // --- r(b, c). ---
+    const r_addr = m.emit(.{ .get_structure = .{ .functor = .{ .name = "b", .arity = 0 }, .register = 1 } });
+    _ = m.emit(.{ .get_structure = .{ .functor = .{ .name = "c", .arity = 0 }, .register = 2 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "r", .arity = 2 }, r_addr);
 
-    try stderr.print("After query (term built on heap):\n", .{});
-    try m.dumpHeap(stderr);
-    try stderr.print("\n", .{});
+    // --- p(X, Y) :- q(X, Z), r(Z, Y). ---
+    // Permanent: Y1 = Y, Y2 = Z
+    // Temporary: X4 = X
+    const p_addr = m.emit(.{ .allocate = .{ .n = 2 } });
+    _ = m.emit(.{ .get_variable = .{ .register = .{ .x = 4 }, .argument = 1 } });
+    _ = m.emit(.{ .get_variable = .{ .register = .{ .y = 1 }, .argument = 2 } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .x = 4 }, .argument = 1 } });
+    _ = m.emit(.{ .put_variable = .{ .register = .{ .y = 2 }, .argument = 2 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "q", .arity = 2 } } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .y = 2 }, .argument = 1 } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .y = 1 }, .argument = 2 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "r", .arity = 2 } } });
+    _ = m.emit(.{ .deallocate = {} });
+    m.addLabel(.{ .name = "p", .arity = 2 }, p_addr);
 
-    // === Program instructions: match p(f(X), h(Y, f(a)), Y) top-down ===
-    // get_structure p/3, X1
-    m.execute(.{ .get_structure = .{ .functor = .{ .name = "p", .arity = 3 }, .register = 1 } });
-    // unify_variable X2
-    m.execute(.{ .unify_variable = .{ .register = 2 } });
-    // unify_variable X3
-    m.execute(.{ .unify_variable = .{ .register = 3 } });
-    // unify_variable X4
-    m.execute(.{ .unify_variable = .{ .register = 4 } });
-    // get_structure f/1, X2
-    m.execute(.{ .get_structure = .{ .functor = .{ .name = "f", .arity = 1 }, .register = 2 } });
-    // unify_variable X5
-    m.execute(.{ .unify_variable = .{ .register = 5 } });
-    // get_structure h/2, X3
-    m.execute(.{ .get_structure = .{ .functor = .{ .name = "h", .arity = 2 }, .register = 3 } });
-    // unify_value X4 (Y)
-    m.execute(.{ .unify_value = .{ .register = 4 } });
-    // unify_variable X6
-    m.execute(.{ .unify_variable = .{ .register = 6 } });
-    // get_structure f/1, X6
-    m.execute(.{ .get_structure = .{ .functor = .{ .name = "f", .arity = 1 }, .register = 6 } });
-    // unify_variable X7
-    m.execute(.{ .unify_variable = .{ .register = 7 } });
-    // get_structure a/0, X7
-    m.execute(.{ .get_structure = .{ .functor = .{ .name = "a", .arity = 0 }, .register = 7 } });
+    // --- Query: ?- p(a, V). ---
+    const q_start = m.emit(.{ .put_structure = .{ .functor = .{ .name = "a", .arity = 0 }, .register = 1 } });
+    _ = m.emit(.{ .put_variable = .{ .register = .{ .x = 3 }, .argument = 2 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 2 } } });
 
-    try stderr.print("After unification:\n", .{});
-    try m.dumpHeap(stderr);
-    try m.dumpRegisters(7, stderr);
-    try stderr.print("\n", .{});
+    m.p = q_start;
+    m.run();
 
     if (m.fail) {
-        try stderr.print("RESULT: unification FAILED\n", .{});
+        try stderr.print("RESULT: execution FAILED\n", .{});
     } else {
-        try stderr.print("RESULT: unification SUCCEEDED\n\n", .{});
-        try stderr.print("  Z = ", .{});
-        try printTerm(&m, z_addr, stderr);
-        try stderr.print("\n", .{});
-        try stderr.print("  W = ", .{});
-        try printTerm(&m, w_addr, stderr);
-        try stderr.print("\n", .{});
+        try stderr.print("RESULT: execution SUCCEEDED\n\n", .{});
+        try stderr.print("  V = ", .{});
+        try printTerm(&m, m.x[3], stderr);
+        try stderr.print("\n\n", .{});
+        try m.dumpHeap(stderr);
     }
 }
