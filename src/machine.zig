@@ -7,6 +7,8 @@ const Cell = cell.Cell;
 const Functor = cell.Functor;
 const Instruction = instruction.Instruction;
 const RegRef = instruction.RegRef;
+const ConstEntry = instruction.ConstEntry;
+const StructEntry = instruction.StructEntry;
 
 pub const Mode = enum { read, write };
 
@@ -18,15 +20,15 @@ pub const MAX_LABELS: usize = 64;
 pub const MAX_STACK_SIZE: usize = 8192;
 pub const MAX_TRAIL_SIZE: usize = 4096;
 
-/// Environment frame layout on stack:
+/// Environment frame layout on stack (definitive per Ch 5.7):
 ///   stack[e + 0] = CE  (continuation environment — previous E)
 ///   stack[e + 1] = CP  (continuation point — return address)
-///   stack[e + 2] = N   (number of permanent variables)
-///   stack[e + 3..] = Y1..YN
+///   stack[e + 2..] = Y1..YN  (permanent variables)
+/// The size N is derived dynamically from CODE[STACK[E+1] - 1] (the n argument
+/// of the call instruction preceding the continuation point).
 const ENV_CE: usize = 0;
 const ENV_CP: usize = 1;
-const ENV_N: usize = 2;
-const ENV_Y_START: usize = 3;
+const ENV_Y_START: usize = 2;
 
 /// Choice point frame layout on stack:
 ///   stack[b + 0]       = N   (number of argument registers saved)
@@ -164,9 +166,23 @@ pub const Machine = struct {
         self.stack[self.e + ENV_Y_START + yi - 1] = val;
     }
 
+    /// Derive the number of permanent variables in the environment at e_addr.
+    /// Per Ch 5.7, the CP slot points to the instruction after "call f/n, N".
+    /// The N (env size) is the .n field of that call instruction.
+    fn envN(self: *const Machine, e_addr: Addr) usize {
+        const cp_val = self.stack[e_addr + ENV_CP];
+        if (cp_val == 0) return 0;
+        // The call instruction is at cp_val - 1.
+        const call_inst = self.code[cp_val - 1];
+        return switch (call_inst) {
+            .call => |c| c.n,
+            else => 0,
+        };
+    }
+
     /// Size of the environment frame at e_addr.
     fn envSize(self: *const Machine, e_addr: Addr) usize {
-        return ENV_Y_START + self.stack[e_addr + ENV_N];
+        return ENV_Y_START + self.envN(e_addr);
     }
 
     /// Size of the choice point frame at b_addr.
@@ -203,6 +219,7 @@ pub const Machine = struct {
         var i = saved_tr;
         while (i < self.tr) : (i += 1) {
             const addr = self.trail[i];
+            // Reset to unbound REF (handles both REF-bound and CON-bound cases)
             self.heap[addr] = .{ .ref = addr };
         }
     }
@@ -252,29 +269,24 @@ pub const Machine = struct {
                 const c2 = self.heap[d2];
                 if (c1 == .ref or c2 == .ref) {
                     self.bind(d1, d2);
-                } else {
-                    const f1_addr = switch (c1) {
-                        .str => |a| a,
-                        else => {
-                            self.fail = true;
-                            continue;
-                        },
-                    };
-                    const f2_addr = switch (c2) {
-                        .str => |a| a,
-                        else => {
-                            self.fail = true;
-                            continue;
-                        },
-                    };
-                    const f1 = switch (self.heap[f1_addr]) {
+                } else if (c1 == .con and c2 == .con) {
+                    if (!std.mem.eql(u8, c1.con, c2.con)) {
+                        self.fail = true;
+                    }
+                } else if (c1 == .lis and c2 == .lis) {
+                    self.pdlPush(c1.lis);
+                    self.pdlPush(c2.lis);
+                    self.pdlPush(c1.lis + 1);
+                    self.pdlPush(c2.lis + 1);
+                } else if (c1 == .str and c2 == .str) {
+                    const f1 = switch (self.heap[c1.str]) {
                         .functor => |f| f,
                         else => {
                             self.fail = true;
                             continue;
                         },
                     };
-                    const f2 = switch (self.heap[f2_addr]) {
+                    const f2 = switch (self.heap[c2.str]) {
                         .functor => |f| f,
                         else => {
                             self.fail = true;
@@ -284,12 +296,14 @@ pub const Machine = struct {
                     if (f1.eql(f2)) {
                         var i: u8 = 1;
                         while (i <= f1.arity) : (i += 1) {
-                            self.pdlPush(f1_addr + i);
-                            self.pdlPush(f2_addr + i);
+                            self.pdlPush(c1.str + i);
+                            self.pdlPush(c2.str + i);
                         }
                     } else {
                         self.fail = true;
                     }
+                } else {
+                    self.fail = true;
                 }
             }
         }
@@ -428,20 +442,17 @@ pub const Machine = struct {
         self.p = self.cp;
     }
 
-    fn execAllocate(self: *Machine, n: u8) void {
+    fn execAllocate(self: *Machine) void {
         const new_e = self.stackTop();
         self.stack[new_e + ENV_CE] = self.e;
         self.stack[new_e + ENV_CP] = @intCast(self.cp);
-        self.stack[new_e + ENV_N] = n;
-        var i: usize = 0;
-        while (i < n) : (i += 1) {
-            self.stack[new_e + ENV_Y_START + i] = 0;
-        }
         self.e = new_e;
     }
 
+    /// LCO-compatible deallocate: sets CP (not P) from continuation,
+    /// then restores E and advances P.
     fn execDeallocate(self: *Machine) void {
-        self.p = self.stack[self.e + ENV_CP];
+        self.cp = self.stack[self.e + ENV_CP];
         self.e = self.stack[self.e + ENV_CE];
     }
 
@@ -505,6 +516,339 @@ pub const Machine = struct {
     }
 
     // =========================================================================
+    // Execute (LCO) — Chapter 5.5
+    // =========================================================================
+
+    fn execExecute(self: *Machine, functor: Functor) void {
+        if (self.lookupLabel(functor)) |addr| {
+            self.num_of_args = functor.arity;
+            self.b0 = self.b;
+            self.p = addr;
+        } else {
+            self.fail = true;
+        }
+    }
+
+    // =========================================================================
+    // Constant instructions — Chapter 5.1-5.2
+    // =========================================================================
+
+    fn execPutConstant(self: *Machine, name: []const u8, xi: u8) void {
+        self.x[xi] = self.heapPush(.{ .con = name });
+    }
+
+    fn execGetConstant(self: *Machine, name: []const u8, xi: u8) void {
+        const addr = self.deref(self.x[xi]);
+        const c = self.heap[addr];
+        switch (c) {
+            .ref => {
+                self.heap[addr] = .{ .con = name };
+                self.trailPush(addr);
+            },
+            .con => |n| {
+                if (!std.mem.eql(u8, n, name)) self.fail = true;
+            },
+            else => self.fail = true,
+        }
+    }
+
+    fn execSetConstant(self: *Machine, name: []const u8) void {
+        _ = self.heapPush(.{ .con = name });
+    }
+
+    fn execUnifyConstant(self: *Machine, name: []const u8) void {
+        switch (self.mode) {
+            .read => {
+                const addr = self.deref(self.s);
+                const c = self.heap[addr];
+                switch (c) {
+                    .ref => {
+                        self.heap[addr] = .{ .con = name };
+                        self.trailPush(addr);
+                    },
+                    .con => |n| {
+                        if (!std.mem.eql(u8, n, name)) self.fail = true;
+                    },
+                    else => self.fail = true,
+                }
+            },
+            .write => {
+                _ = self.heapPush(.{ .con = name });
+            },
+        }
+        self.s += 1;
+    }
+
+    // =========================================================================
+    // List instructions — Chapter 5.2
+    // =========================================================================
+
+    /// put_list Xi: set Xi to <LIS, H>. The next two set instructions
+    /// will fill in head (at H) and tail (at H+1).
+    fn execPutList(self: *Machine, xi: u8) void {
+        // Store a LIS cell on the heap pointing to where head will be written.
+        const addr = self.h;
+        _ = self.heapPush(.{ .lis = addr + 1 });
+        self.x[xi] = addr;
+    }
+
+    /// get_list Xi: match/build list from Xi.
+    fn execGetList(self: *Machine, xi: u8) void {
+        const addr = self.deref(self.x[xi]);
+        const c = self.heap[addr];
+        switch (c) {
+            .ref => {
+                // Write mode: create a list cell
+                const new_addr = self.h;
+                _ = self.heapPush(.{ .lis = new_addr + 1 });
+                self.bind(addr, new_addr);
+                self.mode = .write;
+            },
+            .lis => |a| {
+                // Read mode: set S to point to the first element
+                self.s = a;
+                self.mode = .read;
+            },
+            else => self.fail = true,
+        }
+    }
+
+    // =========================================================================
+    // Anonymous variable instructions — Chapter 5.2
+    // =========================================================================
+
+    fn execSetVoid(self: *Machine, n: u8) void {
+        var i: u8 = 0;
+        while (i < n) : (i += 1) {
+            const addr = self.h;
+            _ = self.heapPush(.{ .ref = addr });
+        }
+    }
+
+    fn execUnifyVoid(self: *Machine, n: u8) void {
+        switch (self.mode) {
+            .read => self.s += n,
+            .write => {
+                var i: u8 = 0;
+                while (i < n) : (i += 1) {
+                    const addr = self.h;
+                    _ = self.heapPush(.{ .ref = addr });
+                }
+            },
+        }
+    }
+
+    // =========================================================================
+    // Unsafe variable instructions — Chapter 5.8
+    // =========================================================================
+
+    fn execPutUnsafeValue(self: *Machine, reg: RegRef, ai: u8) void {
+        const addr = self.deref(self.getReg(reg));
+        if (addr >= self.e) {
+            // Variable is in current environment — globalize it
+            const new_addr = self.h;
+            _ = self.heapPush(.{ .ref = new_addr });
+            self.bind(addr, new_addr);
+            self.x[ai] = new_addr;
+        } else {
+            self.x[ai] = addr;
+        }
+    }
+
+    fn execSetLocalValue(self: *Machine, reg: RegRef) void {
+        const addr = self.deref(self.getReg(reg));
+        if (addr >= self.e) {
+            // Stack variable — globalize
+            const new_addr = self.h;
+            _ = self.heapPush(.{ .ref = new_addr });
+            self.bind(addr, new_addr);
+        } else {
+            _ = self.heapPush(self.heap[addr]);
+        }
+    }
+
+    fn execUnifyLocalValue(self: *Machine, reg: RegRef) void {
+        switch (self.mode) {
+            .read => {
+                self.unify(self.getReg(reg), self.s);
+            },
+            .write => {
+                const addr = self.deref(self.getReg(reg));
+                if (addr >= self.e) {
+                    const new_addr = self.h;
+                    _ = self.heapPush(.{ .ref = new_addr });
+                    self.bind(addr, new_addr);
+                } else {
+                    _ = self.heapPush(self.heap[addr]);
+                }
+            },
+        }
+        self.s += 1;
+    }
+
+    // =========================================================================
+    // Indexing instructions — Chapter 5.10
+    // =========================================================================
+
+    fn execSwitchOnTerm(self: *Machine, v: usize, c: usize, l: usize, s: usize) void {
+        const addr = self.deref(self.x[1]);
+        const cell_val = self.heap[addr];
+        self.p = switch (cell_val) {
+            .ref => v,
+            .con => c,
+            .lis => l,
+            .str => s,
+            .functor => v, // shouldn't happen, treat as variable
+        };
+    }
+
+    fn execSwitchOnConstant(self: *Machine, table: []const ConstEntry) void {
+        const addr = self.deref(self.x[1]);
+        const cell_val = self.heap[addr];
+        switch (cell_val) {
+            .con => |name| {
+                for (table) |entry| {
+                    if (std.mem.eql(u8, entry.name, name)) {
+                        self.p = entry.label;
+                        return;
+                    }
+                }
+                self.fail = true;
+                self.backtrack();
+            },
+            else => {
+                self.fail = true;
+                self.backtrack();
+            },
+        }
+    }
+
+    fn execSwitchOnStructure(self: *Machine, table: []const StructEntry) void {
+        const addr = self.deref(self.x[1]);
+        const cell_val = self.heap[addr];
+        switch (cell_val) {
+            .str => |a| {
+                switch (self.heap[a]) {
+                    .functor => |f| {
+                        for (table) |entry| {
+                            if (entry.functor.eql(f)) {
+                                self.p = entry.label;
+                                return;
+                            }
+                        }
+                        self.fail = true;
+                        self.backtrack();
+                    },
+                    else => {
+                        self.fail = true;
+                        self.backtrack();
+                    },
+                }
+            },
+            else => {
+                self.fail = true;
+                self.backtrack();
+            },
+        }
+    }
+
+    /// try L: like try_me_else but jumps to L, saving next instruction as alternative.
+    fn execTry(self: *Machine, label: usize) void {
+        const new_b = self.stackTop();
+        const n: Addr = self.num_of_args;
+        self.stack[new_b + CP_N] = n;
+        var i: Addr = 1;
+        while (i <= n) : (i += 1) {
+            self.stack[new_b + i] = self.x[i];
+        }
+        self.stack[new_b + n + CP_CE_OFF] = self.e;
+        self.stack[new_b + n + CP_CP_OFF] = @intCast(self.cp);
+        self.stack[new_b + n + CP_B_OFF] = self.b;
+        self.stack[new_b + n + CP_BP_OFF] = @intCast(self.p); // next instruction
+        self.stack[new_b + n + CP_TR_OFF] = self.tr;
+        self.stack[new_b + n + CP_H_OFF] = self.h;
+        self.stack[new_b + n + CP_B0_OFF] = self.b0;
+        self.b = new_b;
+        self.hb = self.h;
+        self.p = label;
+    }
+
+    /// retry L: like retry_me_else but jumps to L, saving next instruction as alternative.
+    fn execRetry(self: *Machine, label: usize) void {
+        const n = self.stack[self.b + CP_N];
+        var i: Addr = 1;
+        while (i <= n) : (i += 1) {
+            self.x[i] = self.stack[self.b + i];
+        }
+        self.e = self.stack[self.b + n + CP_CE_OFF];
+        self.cp = self.stack[self.b + n + CP_CP_OFF];
+        self.stack[self.b + n + CP_BP_OFF] = @intCast(self.p); // next instruction
+        self.unwindTrail(self.stack[self.b + n + CP_TR_OFF]);
+        self.tr = self.stack[self.b + n + CP_TR_OFF];
+        self.h = @intCast(self.stack[self.b + n + CP_H_OFF]);
+        self.hb = self.h;
+        self.p = label;
+    }
+
+    /// trust L: like trust_me but jumps to L.
+    fn execTrust(self: *Machine, label: usize) void {
+        const n = self.stack[self.b + CP_N];
+        var i: Addr = 1;
+        while (i <= n) : (i += 1) {
+            self.x[i] = self.stack[self.b + i];
+        }
+        self.e = self.stack[self.b + n + CP_CE_OFF];
+        self.cp = self.stack[self.b + n + CP_CP_OFF];
+        self.unwindTrail(self.stack[self.b + n + CP_TR_OFF]);
+        self.tr = self.stack[self.b + n + CP_TR_OFF];
+        self.h = @intCast(self.stack[self.b + n + CP_H_OFF]);
+        self.b = self.stack[self.b + n + CP_B_OFF];
+        self.hb = if (self.b == 0) 0 else @intCast(self.stack[self.b + self.stack[self.b] + CP_H_OFF]);
+        self.p = label;
+    }
+
+    // =========================================================================
+    // Cut instructions — Chapter 5.11
+    // =========================================================================
+
+    /// Tidy the trail: remove entries between old_tr and self.tr that are
+    /// no longer conditional (addresses >= HB for heap vars, >= B for stack vars).
+    fn tidyTrail(self: *Machine) void {
+        var i = self.stack[self.b + self.stack[self.b] + CP_TR_OFF];
+        while (i < self.tr) {
+            const addr = self.trail[i];
+            if ((addr < self.hb) or (self.h <= addr and addr < self.b)) {
+                i += 1;
+            } else {
+                // Remove this entry by replacing with the last
+                self.tr -= 1;
+                self.trail[i] = self.trail[self.tr];
+            }
+        }
+    }
+
+    fn execNeckCut(self: *Machine) void {
+        if (self.b > self.b0) {
+            self.b = self.b0;
+            self.hb = if (self.b == 0) 0 else @intCast(self.stack[self.b + self.stack[self.b] + CP_H_OFF]);
+            self.tidyTrail();
+        }
+    }
+
+    fn execGetLevel(self: *Machine, reg: RegRef) void {
+        self.setReg(reg, self.b0);
+    }
+
+    fn execCut(self: *Machine, reg: RegRef) void {
+        const saved_b = self.getReg(reg);
+        if (self.b > saved_b) {
+            self.b = saved_b;
+            self.hb = if (self.b == 0) 0 else @intCast(self.stack[self.b + self.stack[self.b] + CP_H_OFF]);
+            self.tidyTrail();
+        }
+    }
+
+    // =========================================================================
     // Instruction dispatch
     // =========================================================================
 
@@ -523,11 +867,32 @@ pub const Machine = struct {
             .get_value => |gv| self.execGetValue(gv.register, gv.argument),
             .call => |c| self.execCall(c.functor),
             .proceed => self.execProceed(),
-            .allocate => |a| self.execAllocate(a.n),
+            .execute => |ex| self.execExecute(ex.functor),
+            .allocate => self.execAllocate(),
             .deallocate => self.execDeallocate(),
             .try_me_else => |t| self.execTryMeElse(t.label),
             .retry_me_else => |r| self.execRetryMeElse(r.label),
             .trust_me => self.execTrustMe(),
+            .put_constant => |pc| self.execPutConstant(pc.name, pc.register),
+            .get_constant => |gc| self.execGetConstant(gc.name, gc.register),
+            .set_constant => |sc| self.execSetConstant(sc.name),
+            .unify_constant => |uc| self.execUnifyConstant(uc.name),
+            .put_list => |pl| self.execPutList(pl.register),
+            .get_list => |gl| self.execGetList(gl.register),
+            .set_void => |sv| self.execSetVoid(sv.n),
+            .unify_void => |uv| self.execUnifyVoid(uv.n),
+            .put_unsafe_value => |pu| self.execPutUnsafeValue(pu.register, pu.argument),
+            .set_local_value => |sl| self.execSetLocalValue(sl.register),
+            .unify_local_value => |ul| self.execUnifyLocalValue(ul.register),
+            .switch_on_term => |st| self.execSwitchOnTerm(st.v, st.c, st.l, st.s),
+            .switch_on_constant => |sc| self.execSwitchOnConstant(sc.table),
+            .switch_on_structure => |ss| self.execSwitchOnStructure(ss.table),
+            .@"try" => |t| self.execTry(t.label),
+            .retry => |r| self.execRetry(r.label),
+            .trust => |t| self.execTrust(t.label),
+            .neck_cut => self.execNeckCut(),
+            .get_level => |gl| self.execGetLevel(gl.register),
+            .cut => |c| self.execCut(c.register),
         }
     }
 
@@ -581,6 +946,8 @@ pub const Machine = struct {
             .ref => |a| try writer.print("REF({d})", .{a}),
             .str => |a| try writer.print("STR({d})", .{a}),
             .functor => |f| try writer.print("<{s}/{d}>", .{ f.name, f.arity }),
+            .con => |name| try writer.print("CON({s})", .{name}),
+            .lis => |a| try writer.print("LIS({d})", .{a}),
         }
     }
 
@@ -818,37 +1185,41 @@ test "M1: call with unification" {
 test "M2: allocate and deallocate" {
     var m = Machine{};
     m.cp = 42;
-    m.execAllocate(2);
+    m.execAllocate();
     try std.testing.expect(m.e != 0);
     try std.testing.expectEqual(42, m.stack[m.e + ENV_CP]);
-    try std.testing.expectEqual(2, m.stack[m.e + ENV_N]);
     m.stackSetY(1, 100);
     m.stackSetY(2, 200);
     try std.testing.expectEqual(100, m.stackGetY(1));
     try std.testing.expectEqual(200, m.stackGetY(2));
     m.execDeallocate();
-    try std.testing.expectEqual(42, m.p);
+    try std.testing.expectEqual(42, m.cp);
     try std.testing.expectEqual(0, m.e);
 }
 
 test "M2: nested environments" {
     var m = Machine{};
-    m.cp = 10;
-    m.execAllocate(1);
+    // Set up a fake call instruction at code[0] with .n = 1 so envN works
+    m.code[0] = .{ .call = .{ .functor = .{ .name = "x", .arity = 0 }, .n = 1 } };
+    m.code_len = 2;
+    m.cp = 1; // CP points after code[0]
+    m.execAllocate();
     const e1 = m.e;
     m.stackSetY(1, 100);
-    m.cp = 20;
-    m.execAllocate(2);
+    // Set up second call instruction at code[1] with .n = 2
+    m.code[1] = .{ .call = .{ .functor = .{ .name = "y", .arity = 0 }, .n = 2 } };
+    m.cp = 2; // CP points after code[1]
+    m.execAllocate();
     const e2 = m.e;
     try std.testing.expect(e2 > e1);
     m.stackSetY(1, 300);
     m.stackSetY(2, 400);
     m.execDeallocate();
-    try std.testing.expectEqual(20, m.p);
+    try std.testing.expectEqual(2, m.cp);
     try std.testing.expectEqual(e1, m.e);
     try std.testing.expectEqual(100, m.stackGetY(1));
     m.execDeallocate();
-    try std.testing.expectEqual(10, m.p);
+    try std.testing.expectEqual(1, m.cp);
     try std.testing.expectEqual(0, m.e);
 }
 
@@ -865,16 +1236,16 @@ test "M2: Exercise 3.1 — p(X,Y) :- q(X,Z), r(Z,Y)" {
     _ = m.emit(.{ .proceed = {} });
     m.addLabel(.{ .name = "r", .arity = 2 }, r_addr);
 
-    const p_addr = m.emit(.{ .allocate = .{ .n = 2 } });
+    const p_addr = m.emit(.{ .allocate = {} });
     _ = m.emit(.{ .get_variable = .{ .register = .{ .x = 4 }, .argument = 1 } });
     _ = m.emit(.{ .get_variable = .{ .register = .{ .y = 1 }, .argument = 2 } });
     _ = m.emit(.{ .put_value = .{ .register = .{ .x = 4 }, .argument = 1 } });
     _ = m.emit(.{ .put_variable = .{ .register = .{ .y = 2 }, .argument = 2 } });
-    _ = m.emit(.{ .call = .{ .functor = .{ .name = "q", .arity = 2 } } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "q", .arity = 2 }, .n = 2 } });
     _ = m.emit(.{ .put_value = .{ .register = .{ .y = 2 }, .argument = 1 } });
     _ = m.emit(.{ .put_value = .{ .register = .{ .y = 1 }, .argument = 2 } });
-    _ = m.emit(.{ .call = .{ .functor = .{ .name = "r", .arity = 2 } } });
     _ = m.emit(.{ .deallocate = {} });
+    _ = m.emit(.{ .execute = .{ .functor = .{ .name = "r", .arity = 2 } } });
     m.addLabel(.{ .name = "p", .arity = 2 }, p_addr);
 
     const q_start = m.emit(.{ .put_structure = .{ .functor = .{ .name = "a", .arity = 0 }, .register = 1 } });
@@ -902,12 +1273,12 @@ test "M2: fact with call and proceed continuation" {
     _ = m.emit(.{ .proceed = {} });
     m.addLabel(.{ .name = "r", .arity = 1 }, r_label);
 
-    const q_start = m.emit(.{ .allocate = .{ .n = 0 } });
+    const q_start = m.emit(.{ .allocate = {} });
     _ = m.emit(.{ .put_structure = .{ .functor = .{ .name = "a", .arity = 0 }, .register = 1 } });
-    _ = m.emit(.{ .call = .{ .functor = .{ .name = "q", .arity = 1 } } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "q", .arity = 1 }, .n = 0 } });
     _ = m.emit(.{ .put_structure = .{ .functor = .{ .name = "b", .arity = 0 }, .register = 1 } });
-    _ = m.emit(.{ .call = .{ .functor = .{ .name = "r", .arity = 1 } } });
     _ = m.emit(.{ .deallocate = {} });
+    _ = m.emit(.{ .execute = .{ .functor = .{ .name = "r", .arity = 1 } } });
 
     m.p = q_start;
     m.run();
@@ -922,11 +1293,10 @@ test "M2: chain rule p(X) :- q(X) with fact q(a)" {
     _ = m.emit(.{ .proceed = {} });
     m.addLabel(.{ .name = "q", .arity = 1 }, q_label);
 
-    const p_label = m.emit(.{ .allocate = .{ .n = 0 } });
-    _ = m.emit(.{ .get_variable = .{ .register = .{ .x = 4 }, .argument = 1 } });
+    // Chain rule: no allocate/deallocate needed (Ch 5.6)
+    const p_label = m.emit(.{ .get_variable = .{ .register = .{ .x = 4 }, .argument = 1 } });
     _ = m.emit(.{ .put_value = .{ .register = .{ .x = 4 }, .argument = 1 } });
-    _ = m.emit(.{ .call = .{ .functor = .{ .name = "q", .arity = 1 } } });
-    _ = m.emit(.{ .deallocate = {} });
+    _ = m.emit(.{ .execute = .{ .functor = .{ .name = "q", .arity = 1 } } });
     m.addLabel(.{ .name = "p", .arity = 1 }, p_label);
 
     const q_start = m.emit(.{ .put_variable = .{ .register = .{ .x = 3 }, .argument = 1 } });
@@ -1111,16 +1481,16 @@ test "M3: Exercise 4.1 — p(X,a). p(b,X). p(X,Y) :- p(X,a), p(b,Y)" {
     _ = m.emit(.{ .get_variable = .{ .register = .{ .x = 3 }, .argument = 2 } });
     _ = m.emit(.{ .proceed = {} });
     const l2 = m.emit(.{ .trust_me = {} });
-    _ = m.emit(.{ .allocate = .{ .n = 1 } });
+    _ = m.emit(.{ .allocate = {} });
     _ = m.emit(.{ .get_variable = .{ .register = .{ .x = 3 }, .argument = 1 } });
     _ = m.emit(.{ .get_variable = .{ .register = .{ .y = 1 }, .argument = 2 } });
     _ = m.emit(.{ .put_value = .{ .register = .{ .x = 3 }, .argument = 1 } });
     _ = m.emit(.{ .put_structure = .{ .functor = .{ .name = "a", .arity = 0 }, .register = 2 } });
-    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 2 } } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 2 }, .n = 1 } });
     _ = m.emit(.{ .put_structure = .{ .functor = .{ .name = "b", .arity = 0 }, .register = 1 } });
     _ = m.emit(.{ .put_value = .{ .register = .{ .y = 1 }, .argument = 2 } });
-    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 2 } } });
     _ = m.emit(.{ .deallocate = {} });
+    _ = m.emit(.{ .execute = .{ .functor = .{ .name = "p", .arity = 2 } } });
     m.code[p_addr] = .{ .try_me_else = .{ .label = l1 } };
     m.code[l1] = .{ .retry_me_else = .{ .label = l2 } };
     m.addLabel(.{ .name = "p", .arity = 2 }, p_addr);
@@ -1160,11 +1530,10 @@ test "M3: backtracking with rules — p(X) :- q(X). q(a). q(b)." {
     //      put_value X4, A1
     //      call q/1
     //      deallocate
-    const p_addr = m.emit(.{ .allocate = .{ .n = 0 } });
-    _ = m.emit(.{ .get_variable = .{ .register = .{ .x = 4 }, .argument = 1 } });
+    // Chain rule: p(X) :- q(X), no allocate needed
+    const p_addr = m.emit(.{ .get_variable = .{ .register = .{ .x = 4 }, .argument = 1 } });
     _ = m.emit(.{ .put_value = .{ .register = .{ .x = 4 }, .argument = 1 } });
-    _ = m.emit(.{ .call = .{ .functor = .{ .name = "q", .arity = 1 } } });
-    _ = m.emit(.{ .deallocate = {} });
+    _ = m.emit(.{ .execute = .{ .functor = .{ .name = "q", .arity = 1 } } });
     m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
 
     // Query: ?- p(b).
@@ -1216,4 +1585,606 @@ test "M3: heap recovery on backtracking" {
     // Specifically, the query builds: STR(1), b/0 => h=2
     // The second clause matches in read mode, so H stays at 2.
     try std.testing.expectEqual(h_before + 2, m.h);
+}
+
+// =============================================================================
+// Chapter 5 Tests
+// =============================================================================
+
+test "Ch5: put_constant and get_constant" {
+    // Program: p(hello).
+    // Query: ?- p(hello). Should succeed.
+    var m = Machine{};
+
+    const p_addr = m.emit(.{ .get_constant = .{ .name = "hello", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
+
+    const q_start = m.emit(.{ .put_constant = .{ .name = "hello", .register = 1 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 1 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(!m.fail);
+}
+
+test "Ch5: get_constant fails on mismatch" {
+    var m = Machine{};
+
+    const p_addr = m.emit(.{ .get_constant = .{ .name = "hello", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
+
+    const q_start = m.emit(.{ .put_constant = .{ .name = "world", .register = 1 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 1 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(m.fail);
+}
+
+test "Ch5: get_constant unifies with unbound variable" {
+    var m = Machine{};
+
+    const p_addr = m.emit(.{ .get_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
+
+    const q_start = m.emit(.{ .put_variable = .{ .register = .{ .x = 3 }, .argument = 1 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 1 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(!m.fail);
+    const addr = m.deref(m.x[3]);
+    try std.testing.expect(m.heap[addr] == .con);
+    try std.testing.expectEqualStrings("a", m.heap[addr].con);
+}
+
+test "Ch5: set_constant and unify_constant" {
+    // Program: p(f(a)).
+    // Query: ?- p(f(a)). Should succeed.
+    var m = Machine{};
+
+    const p_addr = m.emit(.{ .get_structure = .{ .functor = .{ .name = "f", .arity = 1 }, .register = 1 } });
+    _ = m.emit(.{ .unify_constant = .{ .name = "a" } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
+
+    const q_start = m.emit(.{ .put_structure = .{ .functor = .{ .name = "f", .arity = 1 }, .register = 1 } });
+    _ = m.emit(.{ .set_constant = .{ .name = "a" } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 1 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(!m.fail);
+}
+
+test "Ch5: unify_constant fails on mismatch" {
+    // Program: p(f(a)).
+    // Query: ?- p(f(b)). Should fail.
+    var m = Machine{};
+
+    const p_addr = m.emit(.{ .get_structure = .{ .functor = .{ .name = "f", .arity = 1 }, .register = 1 } });
+    _ = m.emit(.{ .unify_constant = .{ .name = "a" } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
+
+    const q_start = m.emit(.{ .put_structure = .{ .functor = .{ .name = "f", .arity = 1 }, .register = 1 } });
+    _ = m.emit(.{ .set_constant = .{ .name = "b" } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 1 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(m.fail);
+}
+
+test "Ch5: put_list and get_list" {
+    // Program: p([H|T]) — get_list matches a list
+    // Query: ?- p([a|b]).
+    var m = Machine{};
+
+    // p/1: get_list A1, unify_constant a, unify_constant b, proceed
+    const p_addr = m.emit(.{ .get_list = .{ .register = 1 } });
+    _ = m.emit(.{ .unify_constant = .{ .name = "a" } });
+    _ = m.emit(.{ .unify_constant = .{ .name = "b" } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
+
+    // Query: put_list X1, set_constant a, set_constant b, call p/1
+    const q_start = m.emit(.{ .put_list = .{ .register = 1 } });
+    _ = m.emit(.{ .set_constant = .{ .name = "a" } });
+    _ = m.emit(.{ .set_constant = .{ .name = "b" } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 1 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(!m.fail);
+}
+
+test "Ch5: get_list binds unbound variable" {
+    // Program: p([a|[]]).
+    // Query: ?- p(X). X should be [a|[]]
+    var m = Machine{};
+
+    const p_addr = m.emit(.{ .get_list = .{ .register = 1 } });
+    _ = m.emit(.{ .unify_constant = .{ .name = "a" } });
+    _ = m.emit(.{ .unify_constant = .{ .name = "[]" } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
+
+    const q_start = m.emit(.{ .put_variable = .{ .register = .{ .x = 3 }, .argument = 1 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 1 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(!m.fail);
+    const addr = m.deref(m.x[3]);
+    try std.testing.expect(m.heap[addr] == .lis);
+}
+
+test "Ch5: set_void and unify_void" {
+    // Program: p(f(_, _)) — uses unify_void 2
+    // Query: ?- p(f(a, b)). Should succeed.
+    var m = Machine{};
+
+    const p_addr = m.emit(.{ .get_structure = .{ .functor = .{ .name = "f", .arity = 2 }, .register = 1 } });
+    _ = m.emit(.{ .unify_void = .{ .n = 2 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
+
+    const q_start = m.emit(.{ .put_structure = .{ .functor = .{ .name = "f", .arity = 2 }, .register = 1 } });
+    _ = m.emit(.{ .set_constant = .{ .name = "a" } });
+    _ = m.emit(.{ .set_constant = .{ .name = "b" } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 1 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(!m.fail);
+}
+
+test "Ch5: set_void creates unbound variables" {
+    // Build f(_, _) with set_void 2
+    var m = Machine{};
+
+    m.execute(.{ .put_structure = .{ .functor = .{ .name = "f", .arity = 2 }, .register = 1 } });
+    m.execute(.{ .set_void = .{ .n = 2 } });
+
+    try std.testing.expectEqual(4, m.h);
+    // Cells 2 and 3 should be unbound REFs
+    try std.testing.expect(m.heap[2].isUnbound(2));
+    try std.testing.expect(m.heap[3].isUnbound(3));
+}
+
+test "Ch5: execute (LCO) — tail call optimization" {
+    // p(X, Y) :- q(X, Z), r(Z, Y).
+    // Same as Exercise 3.1 but using LCO
+    var m = Machine{};
+
+    const q_addr = m.emit(.{ .get_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .get_constant = .{ .name = "b", .register = 2 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "q", .arity = 2 }, q_addr);
+
+    const r_addr = m.emit(.{ .get_constant = .{ .name = "b", .register = 1 } });
+    _ = m.emit(.{ .get_constant = .{ .name = "c", .register = 2 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "r", .arity = 2 }, r_addr);
+
+    const p_addr = m.emit(.{ .allocate = {} });
+    _ = m.emit(.{ .get_variable = .{ .register = .{ .x = 4 }, .argument = 1 } });
+    _ = m.emit(.{ .get_variable = .{ .register = .{ .y = 1 }, .argument = 2 } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .x = 4 }, .argument = 1 } });
+    _ = m.emit(.{ .put_variable = .{ .register = .{ .y = 2 }, .argument = 2 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "q", .arity = 2 }, .n = 2 } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .y = 2 }, .argument = 1 } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .y = 1 }, .argument = 2 } });
+    _ = m.emit(.{ .deallocate = {} });
+    _ = m.emit(.{ .execute = .{ .functor = .{ .name = "r", .arity = 2 } } });
+    m.addLabel(.{ .name = "p", .arity = 2 }, p_addr);
+
+    const q_start = m.emit(.{ .put_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .put_variable = .{ .register = .{ .x = 3 }, .argument = 2 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 2 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(!m.fail);
+    const v_deref = m.deref(m.x[3]);
+    try std.testing.expect(m.heap[v_deref] == .con);
+    try std.testing.expectEqualStrings("c", m.heap[v_deref].con);
+}
+
+test "Ch5: put_unsafe_value globalizes stack variable" {
+    // p(X,Y) :- q(X,Z), r(Z,Y).
+    // Where Z is unsafe (first occurs in body, last in last goal)
+    // We test that put_unsafe_value properly globalizes Z.
+    var m = Machine{};
+
+    // q/2: q(a, b).
+    const q_addr = m.emit(.{ .get_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .get_constant = .{ .name = "b", .register = 2 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "q", .arity = 2 }, q_addr);
+
+    // r/2: r(b, c).
+    const r_addr = m.emit(.{ .get_constant = .{ .name = "b", .register = 1 } });
+    _ = m.emit(.{ .get_constant = .{ .name = "c", .register = 2 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "r", .arity = 2 }, r_addr);
+
+    // p(X,Y) :- q(X,Z), r(Z,Y).
+    // Y1=Y (safe, appears in head), Y2=Z (unsafe, first in body)
+    const p_addr = m.emit(.{ .allocate = {} });
+    _ = m.emit(.{ .get_variable = .{ .register = .{ .x = 4 }, .argument = 1 } });
+    _ = m.emit(.{ .get_variable = .{ .register = .{ .y = 1 }, .argument = 2 } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .x = 4 }, .argument = 1 } });
+    _ = m.emit(.{ .put_variable = .{ .register = .{ .y = 2 }, .argument = 2 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "q", .arity = 2 }, .n = 2 } });
+    _ = m.emit(.{ .put_unsafe_value = .{ .register = .{ .y = 2 }, .argument = 1 } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .y = 1 }, .argument = 2 } });
+    _ = m.emit(.{ .deallocate = {} });
+    _ = m.emit(.{ .execute = .{ .functor = .{ .name = "r", .arity = 2 } } });
+    m.addLabel(.{ .name = "p", .arity = 2 }, p_addr);
+
+    const q_start = m.emit(.{ .put_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .put_variable = .{ .register = .{ .x = 3 }, .argument = 2 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 2 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(!m.fail);
+    const v_deref = m.deref(m.x[3]);
+    try std.testing.expect(m.heap[v_deref] == .con);
+    try std.testing.expectEqualStrings("c", m.heap[v_deref].con);
+}
+
+test "Ch5: switch_on_term dispatches on constant" {
+    // p(a) :- !. p(b) :- !.
+    // With indexing: switch_on_term -> switch_on_constant -> clause
+    var m = Machine{};
+
+    // Clause code
+    const c1 = m.emit(.{ .get_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    const c2 = m.emit(.{ .get_constant = .{ .name = "b", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+
+    // Sequential search (for variable key)
+    const seq = m.emit(.{ .try_me_else = .{ .label = 0 } });
+    _ = m.emit(.{ .get_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    const seq2 = m.emit(.{ .trust_me = {} });
+    _ = m.emit(.{ .get_constant = .{ .name = "b", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.code[seq] = .{ .try_me_else = .{ .label = seq2 } };
+
+    const con_table = [_]ConstEntry{
+        .{ .name = "a", .label = c1 },
+        .{ .name = "b", .label = c2 },
+    };
+
+    // First level dispatch (placeholder, then patch)
+    const p_addr = m.emit(.{ .switch_on_term = .{ .v = seq, .c = 0, .l = 0, .s = 0 } });
+    const soc_addr = m.emit(.{ .switch_on_constant = .{ .table = &con_table } });
+    m.code[p_addr] = .{ .switch_on_term = .{
+        .v = seq,
+        .c = soc_addr,
+        .l = 0,
+        .s = 0,
+    } };
+    m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
+
+    // Query: ?- p(b).
+    const q_start = m.emit(.{ .put_constant = .{ .name = "b", .register = 1 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 1 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(!m.fail);
+}
+
+test "Ch5: switch_on_term dispatches on variable (sequential search)" {
+    var m = Machine{};
+
+    // Sequential clauses: p(a). p(b).
+    const seq = m.emit(.{ .try_me_else = .{ .label = 0 } });
+    _ = m.emit(.{ .get_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    const seq2 = m.emit(.{ .trust_me = {} });
+    _ = m.emit(.{ .get_constant = .{ .name = "b", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.code[seq] = .{ .try_me_else = .{ .label = seq2 } };
+
+    // Indexing dispatch
+    const p_addr = m.emit(.{ .switch_on_term = .{ .v = seq, .c = seq, .l = 0, .s = 0 } });
+    m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
+
+    // Query: ?- p(X). X is unbound, should go to sequential search, succeed on first clause
+    const q_start = m.emit(.{ .put_variable = .{ .register = .{ .x = 3 }, .argument = 1 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 1 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(!m.fail);
+    const v_deref = m.deref(m.x[3]);
+    try std.testing.expect(m.heap[v_deref] == .con);
+    try std.testing.expectEqualStrings("a", m.heap[v_deref].con);
+}
+
+test "Ch5: try/retry/trust indexing" {
+    // p(a). p(b). p(c).
+    // With try/retry/trust for third-level indexing on constants
+    var m = Machine{};
+
+    const c1 = m.emit(.{ .get_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    const c2 = m.emit(.{ .get_constant = .{ .name = "b", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    const c3 = m.emit(.{ .get_constant = .{ .name = "c", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+
+    // try/retry/trust chain
+    const chain = m.emit(.{ .@"try" = .{ .label = c1 } });
+    _ = m.emit(.{ .retry = .{ .label = c2 } });
+    _ = m.emit(.{ .trust = .{ .label = c3 } });
+
+    // Query: ?- p(c). Use try/retry/trust to find the right clause.
+    m.num_of_args = 1;
+    const q_start = m.emit(.{ .put_constant = .{ .name = "c", .register = 1 } });
+    const call_addr = m.emit(.{ .call = .{ .functor = .{ .name = "chain", .arity = 1 } } });
+    _ = call_addr;
+    m.addLabel(.{ .name = "chain", .arity = 1 }, chain);
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(!m.fail);
+}
+
+test "Ch5: neck_cut — shallow cut" {
+    // p(X) :- !, q(X).
+    // p(b).
+    // q(a).
+    // Query: ?- p(a). Should succeed via first clause, cut prevents second.
+    var m = Machine{};
+
+    // q(a).
+    const q_addr = m.emit(.{ .get_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "q", .arity = 1 }, q_addr);
+
+    // p/1: try_me_else L2
+    //      neck_cut
+    //      execute q/1
+    // L2:  trust_me
+    //      get_constant b, A1
+    //      proceed
+    const p_addr = m.emit(.{ .try_me_else = .{ .label = 0 } });
+    _ = m.emit(.{ .neck_cut = {} });
+    _ = m.emit(.{ .execute = .{ .functor = .{ .name = "q", .arity = 1 } } });
+    const l2 = m.emit(.{ .trust_me = {} });
+    _ = m.emit(.{ .get_constant = .{ .name = "b", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.code[p_addr] = .{ .try_me_else = .{ .label = l2 } };
+    m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
+
+    // Query: ?- p(a).
+    const q_start = m.emit(.{ .put_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 1 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(!m.fail);
+}
+
+test "Ch5: neck_cut prevents backtracking to second clause" {
+    // p(X) :- !, q(X).
+    // p(b).
+    // q(a).
+    // Query: ?- p(b). First clause cuts, q(b) fails, p(b) should fail
+    // because cut removed the second clause.
+    var m = Machine{};
+
+    const q_addr = m.emit(.{ .get_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "q", .arity = 1 }, q_addr);
+
+    const p_addr = m.emit(.{ .try_me_else = .{ .label = 0 } });
+    _ = m.emit(.{ .neck_cut = {} });
+    _ = m.emit(.{ .execute = .{ .functor = .{ .name = "q", .arity = 1 } } });
+    const l2 = m.emit(.{ .trust_me = {} });
+    _ = m.emit(.{ .get_constant = .{ .name = "b", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.code[p_addr] = .{ .try_me_else = .{ .label = l2 } };
+    m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
+
+    const q_start = m.emit(.{ .put_constant = .{ .name = "b", .register = 1 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 1 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(m.fail);
+}
+
+test "Ch5: deep cut with get_level and cut" {
+    // p(X) :- q(X), !, r(X).
+    // p(b).
+    // q(a). q(b).
+    // r(a).
+    // Query: ?- p(a). q(a) succeeds, cut, r(a) succeeds.
+    var m = Machine{};
+
+    // q/1: q(a). q(b).
+    const qa = m.emit(.{ .try_me_else = .{ .label = 0 } });
+    _ = m.emit(.{ .get_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    const qb = m.emit(.{ .trust_me = {} });
+    _ = m.emit(.{ .get_constant = .{ .name = "b", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.code[qa] = .{ .try_me_else = .{ .label = qb } };
+    m.addLabel(.{ .name = "q", .arity = 1 }, qa);
+
+    // r(a).
+    const r_addr = m.emit(.{ .get_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "r", .arity = 1 }, r_addr);
+
+    // p(X) :- q(X), !, r(X).
+    // Y1 = X, Y2 = B0 (cut register)
+    const p_addr = m.emit(.{ .try_me_else = .{ .label = 0 } });
+    _ = m.emit(.{ .allocate = {} });
+    _ = m.emit(.{ .get_level = .{ .register = .{ .y = 2 } } });
+    _ = m.emit(.{ .get_variable = .{ .register = .{ .y = 1 }, .argument = 1 } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .y = 1 }, .argument = 1 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "q", .arity = 1 }, .n = 2 } });
+    _ = m.emit(.{ .cut = .{ .register = .{ .y = 2 } } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .y = 1 }, .argument = 1 } });
+    _ = m.emit(.{ .deallocate = {} });
+    _ = m.emit(.{ .execute = .{ .functor = .{ .name = "r", .arity = 1 } } });
+    // p(b).
+    const p2 = m.emit(.{ .trust_me = {} });
+    _ = m.emit(.{ .get_constant = .{ .name = "b", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.code[p_addr] = .{ .try_me_else = .{ .label = p2 } };
+    m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
+
+    // Query: ?- p(a).
+    const q_start = m.emit(.{ .put_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 1 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(!m.fail);
+}
+
+test "Ch5: deep cut prevents backtracking past cut point" {
+    // p(X) :- q(X), !, r(X).
+    // p(fallback).
+    // q(a). q(b).
+    // r(b).   (note: r(a) does NOT exist)
+    // Query: ?- p(a). q(a) succeeds, cut, r(a) fails.
+    // Cut prevents backtracking to q(b) AND to p(fallback). Should fail.
+    var m = Machine{};
+
+    const qa = m.emit(.{ .try_me_else = .{ .label = 0 } });
+    _ = m.emit(.{ .get_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    const qb = m.emit(.{ .trust_me = {} });
+    _ = m.emit(.{ .get_constant = .{ .name = "b", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.code[qa] = .{ .try_me_else = .{ .label = qb } };
+    m.addLabel(.{ .name = "q", .arity = 1 }, qa);
+
+    const r_addr = m.emit(.{ .get_constant = .{ .name = "b", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.addLabel(.{ .name = "r", .arity = 1 }, r_addr);
+
+    const p_addr = m.emit(.{ .try_me_else = .{ .label = 0 } });
+    _ = m.emit(.{ .allocate = {} });
+    _ = m.emit(.{ .get_level = .{ .register = .{ .y = 2 } } });
+    _ = m.emit(.{ .get_variable = .{ .register = .{ .y = 1 }, .argument = 1 } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .y = 1 }, .argument = 1 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "q", .arity = 1 }, .n = 2 } });
+    _ = m.emit(.{ .cut = .{ .register = .{ .y = 2 } } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .y = 1 }, .argument = 1 } });
+    _ = m.emit(.{ .deallocate = {} });
+    _ = m.emit(.{ .execute = .{ .functor = .{ .name = "r", .arity = 1 } } });
+    const p2 = m.emit(.{ .trust_me = {} });
+    _ = m.emit(.{ .get_constant = .{ .name = "fallback", .register = 1 } });
+    _ = m.emit(.{ .proceed = {} });
+    m.code[p_addr] = .{ .try_me_else = .{ .label = p2 } };
+    m.addLabel(.{ .name = "p", .arity = 1 }, p_addr);
+
+    const q_start = m.emit(.{ .put_constant = .{ .name = "a", .register = 1 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "p", .arity = 1 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(m.fail);
+}
+
+test "Ch5: conc/3 with constants and lists" {
+    // conc([], L, L).
+    // conc([H|T], L, [H|R]) :- conc(T, L, R).
+    // Query: ?- conc([a], [b], X).
+    // Expected: X = [a|[b|[]]] = [a, b]
+    var m = Machine{};
+
+    // conc/3, clause 1: conc([], L, L).
+    //   get_constant [], A1
+    //   get_value A2, A3
+    //   proceed
+    const conc1 = m.emit(.{ .try_me_else = .{ .label = 0 } });
+    _ = m.emit(.{ .get_constant = .{ .name = "[]", .register = 1 } });
+    _ = m.emit(.{ .get_value = .{ .register = .{ .x = 2 }, .argument = 3 } });
+    _ = m.emit(.{ .proceed = {} });
+
+    // conc/3, clause 2: conc([H|T], L, [H|R]) :- conc(T, L, R).
+    //   allocate
+    //   get_list A1
+    //   unify_variable X4          % H
+    //   unify_variable Y1          % T (permanent — used across call)
+    //   get_variable Y2, A2        % L
+    //   get_list A3
+    //   unify_value X4             % H
+    //   unify_variable Y3          % R
+    //   put_value Y1, A1           % T -> A1
+    //   put_value Y2, A2           % L -> A2
+    //   put_value Y3, A3           % R -> A3
+    //   deallocate
+    //   execute conc/3
+    const conc2 = m.emit(.{ .trust_me = {} });
+    _ = m.emit(.{ .allocate = {} });
+    _ = m.emit(.{ .get_list = .{ .register = 1 } });
+    _ = m.emit(.{ .unify_variable = .{ .register = .{ .x = 4 } } });
+    _ = m.emit(.{ .unify_variable = .{ .register = .{ .y = 1 } } });
+    _ = m.emit(.{ .get_variable = .{ .register = .{ .y = 2 }, .argument = 2 } });
+    _ = m.emit(.{ .get_list = .{ .register = 3 } });
+    _ = m.emit(.{ .unify_value = .{ .register = .{ .x = 4 } } });
+    _ = m.emit(.{ .unify_variable = .{ .register = .{ .y = 3 } } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .y = 1 }, .argument = 1 } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .y = 2 }, .argument = 2 } });
+    _ = m.emit(.{ .put_value = .{ .register = .{ .y = 3 }, .argument = 3 } });
+    _ = m.emit(.{ .deallocate = {} });
+    _ = m.emit(.{ .execute = .{ .functor = .{ .name = "conc", .arity = 3 } } });
+    m.code[conc1] = .{ .try_me_else = .{ .label = conc2 } };
+    m.addLabel(.{ .name = "conc", .arity = 3 }, conc1);
+
+    // Query: ?- conc([a], [b], X).
+    // Build [a] = [a|[]]
+    const q_start = m.emit(.{ .put_list = .{ .register = 1 } });
+    _ = m.emit(.{ .set_constant = .{ .name = "a" } });
+    _ = m.emit(.{ .set_constant = .{ .name = "[]" } });
+    // Build [b] = [b|[]]
+    _ = m.emit(.{ .put_list = .{ .register = 2 } });
+    _ = m.emit(.{ .set_constant = .{ .name = "b" } });
+    _ = m.emit(.{ .set_constant = .{ .name = "[]" } });
+    // X is unbound
+    _ = m.emit(.{ .put_variable = .{ .register = .{ .x = 5 }, .argument = 3 } });
+    _ = m.emit(.{ .call = .{ .functor = .{ .name = "conc", .arity = 3 } } });
+
+    m.p = q_start;
+    m.run();
+    try std.testing.expect(!m.fail);
+
+    // X should be [a|[b|[]]]
+    const x_addr = m.deref(m.x[5]);
+    const x_cell = m.heap[x_addr];
+    try std.testing.expect(x_cell == .lis);
+    // Head of outer list should be 'a'
+    const head_addr = m.deref(x_cell.lis);
+    try std.testing.expect(m.heap[head_addr] == .con);
+    try std.testing.expectEqualStrings("a", m.heap[head_addr].con);
+    // Tail should be [b|[]]
+    const tail_addr = m.deref(x_cell.lis + 1);
+    const tail_cell = m.heap[tail_addr];
+    try std.testing.expect(tail_cell == .lis);
+    // Head of inner list should be 'b'
+    const inner_head = m.deref(tail_cell.lis);
+    try std.testing.expect(m.heap[inner_head] == .con);
+    try std.testing.expectEqualStrings("b", m.heap[inner_head].con);
+    // Tail of inner list should be []
+    const inner_tail = m.deref(tail_cell.lis + 1);
+    try std.testing.expect(m.heap[inner_tail] == .con);
+    try std.testing.expectEqualStrings("[]", m.heap[inner_tail].con);
 }

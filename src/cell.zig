@@ -17,14 +17,18 @@ pub const Functor = struct {
     }
 };
 
-/// A tagged heap cell. Three variants for Chapter 2:
+/// A tagged heap cell.
 /// - ref: variable cell (self-referential when unbound)
 /// - str: structure pointer (points to functor cell on heap)
 /// - functor: functor cell (name/arity, sits before subterm cells)
+/// - con: constant (0-arity atom stored directly in cell)
+/// - lis: list pointer (points to first element of a pair; second is at addr+1)
 pub const Cell = union(enum) {
     ref: Addr,
     str: Addr,
     functor: Functor,
+    con: []const u8,
+    lis: Addr,
 
     /// Returns true if this is an unbound variable (self-referential REF).
     pub fn isUnbound(self: Cell, addr: Addr) bool {
@@ -39,6 +43,8 @@ pub const Cell = union(enum) {
             .ref => |a| try writer.print("REF({d})", .{a}),
             .str => |a| try writer.print("STR({d})", .{a}),
             .functor => |f| try writer.print("<{s}/{d}>", .{ f.name, f.arity }),
+            .con => |name| try writer.print("CON({s})", .{name}),
+            .lis => |a| try writer.print("LIS({d})", .{a}),
         }
     }
 };
