@@ -73,12 +73,14 @@ pub fn build(b: *std.Build) void {
             // List of modules available for import in source files part of the
             // root module.
             .imports = &.{
-                // Here "wam" is the name you will use in your source code to
-                // import this module (e.g. `@import("wam")`). The name is
-                // repeated because you are allowed to rename your imports, which
-                // can be extremely useful in case of collisions (which can happen
-                // importing modules from different packages).
                 .{ .name = "wam", .module = mod },
+                .{ .name = "prolog_repl", .module = b.createModule(.{
+                    .root_source_file = b.path("src/prolog/repl.zig"),
+                    .target = target,
+                    .imports = &.{
+                        .{ .name = "wam", .module = mod },
+                    },
+                }) },
             },
         }),
     });
@@ -138,9 +140,22 @@ pub fn build(b: *std.Build) void {
     // A top level step for running all tests. dependOn can be called multiple
     // times and since the two run steps do not depend on one another, this will
     // make the two of them run in parallel.
+    // Prolog front-end tests (need wam module available)
+    const prolog_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/prolog/compiler.zig"),
+            .target = target,
+            .imports = &.{
+                .{ .name = "wam", .module = mod },
+            },
+        }),
+    });
+    const run_prolog_tests = b.addRunArtifact(prolog_tests);
+
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&run_prolog_tests.step);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //

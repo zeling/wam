@@ -194,7 +194,17 @@ pub const Machine = struct {
     /// Compute the top of stack (next free address) considering both E and B.
     fn stackTop(self: *const Machine) Addr {
         if (self.e == 0 and self.b == 0) return 1;
-        const e_top: Addr = if (self.e == 0) 0 else @intCast(self.e + self.envSize(self.e));
+        // For the current environment, use the current CP to determine
+        // the number of live Y registers (not the saved CP from allocate,
+        // which refers to the outer caller's N).
+        const e_top: Addr = if (self.e == 0) 0 else blk: {
+            const current_n: usize = if (self.cp == 0) 0 else switch (self.code[self.cp - 1]) {
+                .call => |c| c.n,
+                else => 0,
+            };
+            const saved_n = self.envN(self.e);
+            break :blk @intCast(self.e + ENV_Y_START + @max(current_n, saved_n));
+        };
         const b_top: Addr = if (self.b == 0) 0 else @intCast(self.b + self.choiceSize(self.b));
         return @max(e_top, b_top);
     }
@@ -921,20 +931,34 @@ pub const Machine = struct {
 
     /// Execute instructions from the code area starting at P until halt or fail.
     pub fn run(self: *Machine) void {
+        self.cp = self.code_len;
+        self.continueExec();
+    }
+
+    /// Resume execution from current P without reinitializing CP.
+    /// Used after forceRetry() to continue searching for solutions.
+    pub fn continueExec(self: *Machine) void {
         self.halt = false;
         self.fail = false;
-        self.cp = self.code_len;
         while (!self.halt) {
             if (self.p >= self.code_len) break;
             const inst = self.code[self.p];
             self.p += 1;
             self.execute(inst);
-            // On failure, attempt backtracking
             if (self.fail) {
                 self.backtrack();
-                // If backtrack set fail again, we're done
+                if (self.fail) break;
             }
         }
+    }
+
+    /// Force backtracking to find the next solution.
+    /// Returns true if a choice point was available (call resume() next),
+    /// false if no more solutions exist.
+    pub fn forceRetry(self: *Machine) bool {
+        if (self.b == 0) return false;
+        self.backtrack();
+        return !self.fail;
     }
 
     // =========================================================================

@@ -1,8 +1,10 @@
 const std = @import("std");
 const wam = @import("wam");
+const prolog_repl = @import("prolog_repl");
 
 const Machine = wam.Machine;
 const Addr = wam.Addr;
+const Repl = prolog_repl.Repl;
 
 /// Print a term rooted at the given heap address, following derefs.
 /// Renders lists in Prolog bracket notation when tail is [] or another list.
@@ -86,6 +88,45 @@ fn runExample(m: *Machine, title: []const u8, program: []const u8, query: []cons
 const Binding = struct { name: []const u8, reg: u8 };
 
 pub fn main() !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    // Check for --examples flag
+    const args = try std.process.argsAlloc(allocator);
+    defer std.process.argsFree(allocator, args);
+
+    var run_examples = false;
+    var load_file: ?[]const u8 = null;
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--examples")) {
+            run_examples = true;
+        } else if (!std.mem.startsWith(u8, arg, "-")) {
+            load_file = arg;
+        }
+    }
+
+    if (run_examples) {
+        return runExamples();
+    }
+
+    // Launch Prolog REPL
+    var repl = Repl.init(allocator);
+    defer repl.deinit();
+
+    if (load_file) |path| {
+        repl.loadFile(path) catch |err| {
+            var errbuf: [1024]u8 = undefined;
+            var err_writer = std.fs.File.stderr().writer(&errbuf);
+            err_writer.interface.print("Error loading {s}: {}\n", .{ path, err }) catch {};
+            err_writer.interface.flush() catch {};
+        };
+    }
+
+    try repl.run();
+}
+
+fn runExamples() !void {
     var buf: [8192]u8 = undefined;
     var stderr_writer = std.fs.File.stderr().writer(&buf);
     const stderr = &stderr_writer.interface;
